@@ -2,7 +2,7 @@
 
 Multi-agent customer support system using Retrieval-Augmented Generation (RAG) to analyze complaints and generate evidence-based response drafts.
 
-This repository currently contains **Phase 1 (Data Preparation)** and **Phase 2 (Retrieval)**: the data foundation, the deterministic policy-processing pipeline, and embedding-based policy search with citations. Agents and the user interface are **not** implemented yet.
+This repository currently contains **Phase 1 (Data Preparation)**, **Phase 2 (Retrieval)** and the **Phase 3 agent layer**: the data foundation, the deterministic policy-processing pipeline, embedding-based policy search with citations, and five cooperating agents that turn a complaint into a validated, cited reply draft. The pipeline wiring/orchestration and the user interface are **not** implemented yet.
 
 ---
 
@@ -20,11 +20,12 @@ The project uses **ZARA Egypt** as a case study. Policy knowledge is drawn from 
 |---|---|---|
 | 1. Data Preparation | Policy sourcing, synthetic order dataset, PDF extraction & chunking | **Completed** |
 | 2. Retrieval | Embeddings, FAISS vector index, top-k retrieval with citations | **Completed** (see limitations) |
-| 3. RAG / Agents | Multi-agent orchestration | Pending |
+| 3. Agents | Complaint Analyzer, Customer Context, Policy Research, Resolution, Response Validator | **Completed** (`src/agents/`, see limitations) |
+| 3b. Integration | Shared state schema, pipeline wiring, conditional handling and guardrails around the agents | Pending |
 | 4. Interface | Streamlit application | Pending |
 | 5. Evaluation | Retrieval and response-quality evaluation | Pending |
 
-> The immediate next step is the multi-agent layer, which consumes the retriever. Agent development and the Streamlit interface have not started.
+> The immediate next step is wiring the agents into one pipeline (shared state, conditional routing on `validation.action`, input guardrails) and the Streamlit interface. The agents already follow a simple `agent(state) -> partial_state` contract so they can be connected as-is (see `src/agents/README.md`).
 
 ---
 
@@ -42,26 +43,29 @@ JSONL chunks         ──► bge-m3 embeddings    ──► FAISS index ──
 - **Dataset pipeline** (`src/data_preparation/`): generates and validates a synthetic ZARA Egypt order/customer dataset.
 - **Retrieval** (`src/retrieval/`): embeds the chunks, stores them in a FAISS index, and returns the best passages with their source file, page, section, and URL.
 
+### Implemented (Phase 3 — agent layer)
+
+```
+complaint ─► Complaint Analyzer ─► Customer Context ─► Policy Research ─► Resolution ─► Response Validator ─► reply
+              intent, language,      order lookup +      policy passages     decision +     independent re-check,
+              missing info,          deadlines, refund   with citations      cited draft    safe fallback,
+              guardrail flags        method, special     (intent map +       + note for     human approval
+                                     category rules      FAISS search)       the reviewer   always required
+```
+
+| Agent | File | Role |
+|---|---|---|
+| Complaint Analyzer | `complaint_analyzer.py` | Intent, language (EN/AR), order/customer id, missing information, sentiment, policy-override and guarantee-demand flags, topics the documents do not cover |
+| Customer Context | `customer_context.py` | Order lookup in `customers.csv`, return deadline, lateness, refund method, special-category rules; explicit "DATA UNAVAILABLE" when nothing matches |
+| Policy Research | `policy_research.py` | Collects the policy passages (with citation fields) via an intent→chunk map plus FAISS search; reports `sufficient / partial / insufficient` evidence |
+| Resolution | `resolution.py` | Deterministic decision and a bilingual draft; every policy sentence carries its source `[n]`; recommendation for the human reviewer |
+| Response Validator | `response_validator.py` | Re-checks citations, numbers, dates, promises, eligibility, order id, internal leaks, hand-off and language; keeps a failed draft only for the human |
+
+Details, the `state` key table and the routing suggestion are in [`src/agents/README.md`](src/agents/README.md).
+
 ### Planned (not implemented)
 
-```
-Customer complaint
-      │
-      ▼
-Complaint Analyzer ──► Evidence Retriever (embeddings + FAISS) ──► Response Drafter
-      │                          │                                    │
-      └──────────────► Orchestrator ◄──────────────────────────────────┘
-                                 │
-                                 ▼
-                    Policy/Guardrail Validator
-                                 │
-                                 ▼
-                 Evidence-based response draft (with citations)
-```
-
-Planned components:
-
-1. **Multi-agent layer** — complaint analysis, evidence retrieval, response drafting, and policy-compliance validation.
+1. **Pipeline integration** — shared state schema, connecting the agents, conditional routing on `validation.action`, input validation before the pipeline (helper provided in `src/agents/guardrails.py`).
 2. **Interface** — a Streamlit app for submitting complaints and reviewing drafts with citations.
 
 ---
@@ -80,13 +84,26 @@ Planned components:
 │   │   └── validate_customers.py        # dataset integrity validation
 │   ├── processing/
 │   │   └── process_policies.py          # PDF extraction, cleaning, chunking
-│   └── retrieval/
-│       ├── build_index.py               # embeddings + FAISS index
-│       └── retriever.py                 # search with citations
+│   ├── retrieval/
+│   │   ├── build_index.py               # embeddings + FAISS index
+│   │   └── retriever.py                 # search with citations
+│   └── agents/
+│       ├── README.md                    # agent contract, state keys, design decisions
+│       ├── base.py                      # constants, Agent interface, optional LLM hook
+│       ├── complaint_analyzer.py        # agent 1
+│       ├── customer_context.py          # agent 2
+│       ├── policy_research.py           # agent 3
+│       ├── resolution.py                # agent 4
+│       ├── response_validator.py        # agent 5
+│       ├── messages.py                  # bilingual (EN/AR) reply sentences
+│       ├── guardrails.py                # input validation, LLM call budget
+│       ├── keyword_retriever.py         # lightweight fallback retriever (tests / no FAISS)
+│       └── demo.py                      # command-line demo
 ├── tests/
 │   ├── questions.py                     # test questions and expected evidence
 │   ├── run_questions.py                 # print results and scores
 │   ├── test_retrieval.py                # pytest checks
+│   ├── test_agents.py                   # 50 tests for the agent layer
 │   └── compare_models.py                # compare embedding models
 ├── data/
 │   └── customers/
@@ -172,6 +189,45 @@ This is a small development set that was also used to choose the model and `k`, 
 
 ---
 
+## Completed Work (Phase 3 — agents)
+
+### Design decisions
+
+- **Decisions are deterministic.** Deadlines (30 days from the shipping date for online orders, from the purchase date for in-store), eligibility, special categories (men's underwear, swimwear, fragrances…), fees and refund method (cash on delivery → Voucher Card or bank transfer) come from order data plus policy rules, never from free-text generation.
+- **No LLM is required.** The agents run rule-based; an LLM can optionally classify unclear complaints and rephrase the final draft (`LLM_PROVIDER=anthropic|openai`). A rephrased draft is rejected if it changes any number, date or citation marker. The LLM path has not been tested against a real API yet.
+- **Citations are mandatory.** A policy sentence is dropped if its evidence was not retrieved; the reply ends with a numbered *Sources* list (document, section, page, URL).
+- **Honest about gaps.** Topics the documents do not answer (store address, sale-item rules, compensation) are detected and answered with "the documents don't say this" plus a hand-off to a person.
+- **Time is the dataset snapshot** (`2026-12-12`, `src/agents/base.py`), not today's date.
+- **Bilingual.** Complaints and replies are English or Arabic (MSA / Egyptian phrasing).
+
+### Guardrails implemented
+
+| Guardrail | Where |
+|---|---|
+| Output validation: citations, numbers, dates, promises, eligibility re-derivation, order id, leaks, language | `ResponseValidator` (blocking issues replace the reply with a safe hand-off message) |
+| Human approval: nothing is sent, refunded or cancelled by the system | `validation.requires_human_approval` is always `True`; guarantee demands and policy-override attempts are routed to a person |
+| Untrusted text: customer text and policy text are only data | override attempts ("ignore the policy…") are flagged and ignored; the reply states that only the official policy applies |
+| Privacy: `scenario_tag` is never exposed; an order of another customer returns nothing | `CustomerContextAgent` |
+| Budget: LLM calls per complaint, passages per answer | `guardrails.BudgetedLLM`, `MAX_PASSAGES`, `SEMANTIC_K` |
+| Input validation (length, id format) | `guardrails.validate_input` (to be called by the pipeline before the agents) |
+
+### Tests
+
+`python -m pytest tests/test_agents.py -q` runs 50 tests (intents, guardrail flags, order facts for all 15 dataset edge-case scenarios, end-to-end replies in English and Arabic, validator rejection of invented numbers / guarantees / fake sources / wrong decisions). They use the lightweight keyword retriever, so they need neither the embedding model nor FAISS, but they do read the local, untracked policy chunks (`data/index/policy_meta.json` or `data/processed/policy_chunks.jsonl`) and the tracked `customers.csv`. The same flow was also run manually with the real bge-m3 + FAISS retriever on a damaged-item case.
+
+### Run the agents
+
+```powershell
+python -m src.agents.demo "My item arrived damaged. What is the refund process?" --order SYN-ORD-023946
+python -m src.agents.demo "عندي كام يوم أرجّع المنتج؟" --keyword     # --keyword: skip bge-m3 / FAISS
+python -m src.agents.demo "My package is late" --order SYN-ORD-023040 --debug   # print every agent's output
+python -m pytest tests/test_agents.py -q
+```
+
+Without `--keyword` the agents use `PolicyRetriever` (needs `data/index/policy.faiss` and `policy_meta.json`). If it cannot be loaded, a warning with the reason is printed and the keyword retriever is used; `evidence["retriever"]` always tells which one ran.
+
+---
+
 ## Technologies
 
 **Implemented**
@@ -183,9 +239,11 @@ This is a small development set that was also used to choose the model and `k`, 
 - FAISS — vector search
 - pytest — retrieval checks
 
+- Rule-based agents in plain Python (no framework); optional Anthropic / OpenAI SDK for rephrasing
+
 **Planned**
 
-- Multi-agent orchestration for analysis, retrieval, drafting, and validation
+- Pipeline wiring and conditional handling around the agents
 - Streamlit for the user interface
 
 ---
@@ -234,6 +292,10 @@ python -m pytest tests
 
 `pytest` checks the top 3, so T1 is currently expected to fail. After the model has been downloaded once, you can run offline with `$env:HF_HUB_OFFLINE="1"`.
 
+### Try the agents
+
+See *Run the agents* above. The agents only need `pandas` and the local data files; the embedding model and FAISS are needed only for the real retriever.
+
 ---
 
 ## Data & Privacy Notes
@@ -251,16 +313,24 @@ python -m pytest tests
 - [x] Build embeddings and a FAISS vector index.
 - [x] Implement the retrieval pipeline with citations.
 - [ ] Verify citations against the source PDFs.
-- [ ] Handle questions the documents do not answer.
-- [ ] Implement the multi-agent workflow (complaint analysis, evidence retrieval, response drafting, validation).
+- [x] Handle questions the documents do not answer (agent level: gap detection, honest reply, hand-off to a person).
+- [x] Implement the agents (complaint analysis, customer context, policy research, resolution, validation).
+- [ ] Connect the agents in one pipeline with shared state and conditional routing.
+- [ ] Run the agents on all seven test questions with the real retriever and record the actual results.
 - [ ] Build the Streamlit interface.
-- [ ] Add evaluation for retrieval quality and response groundedness.
+- [ ] Add evaluation for retrieval quality and response groundedness (the validator checks groundedness per reply, but there is no measured evaluation yet).
 
 ---
 
 ## Limitations
 
-- No agent behavior or user interface exists yet.
+- The user interface and the pipeline wiring do not exist yet; the agents are tested individually and through a simple sequential runner (`run_agents`).
+- Each complaint gets one primary intent; secondary intents are reported but not answered separately (an exception: a damaged item with a refund question also gets the refund process).
+- No return or refund records exist in the synthetic data, so the status of a specific refund cannot be verified.
+- Arabic is understood by keyword rules; unusual phrasing falls back to `general_info` and a hand-off. Arabic replies that quote a general policy passage quote the official English text.
+- `ESCALATE_OVERDUE_DAYS = 5` (hand-off for late deliveries) is an internal business rule, not a ZARA policy.
+- The agent tests run on the keyword retriever; the main retrieval weakness (T1 ranked 6th by embeddings) is compensated by an intent→chunk map that always includes the key passages for each intent.
+- The optional LLM code path has not been run against a real API.
 - Retrieval has no "not found" cut-off (`MIN_SCORE = None`): scores of answerable and unanswerable questions are too close. Downstream agents must check that a passage actually answers the question.
 - Payment method names are missing from the extracted chunks (the Payment Methods page), and need a fix in `process_policies.py`.
 - The synthetic dataset simplifies split shipments and is intended for development and testing only.
